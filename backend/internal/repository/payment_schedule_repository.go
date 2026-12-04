@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"finance-webapps/backend/internal/domain"
@@ -56,8 +57,8 @@ func (r *paymentScheduleRepository) GetAll(ctx context.Context, filter domain.Pa
 			Update("status", "OVERDUE")
 	}()
 
-	// Apply Status Filters according to PRD
-	switch filter.Status {
+	// Apply Status Filters according to PRD (case-insensitive for external integrations)
+	switch strings.ToUpper(strings.TrimSpace(filter.Status)) {
 	case "UPCOMING":
 		query = query.Where("payment_schedules.due_date > ? AND payment_schedules.status NOT IN ('PAID', 'CANCELLED')", sevenDaysLater)
 	case "DUE_TODAY":
@@ -70,6 +71,10 @@ func (r *paymentScheduleRepository) GetAll(ctx context.Context, filter domain.Pa
 		query = query.Where("payment_schedules.status = ?", "PAID")
 	case "PARTIALLY_PAID":
 		query = query.Where("payment_schedules.status = ?", "PARTIALLY_PAID")
+	}
+
+	if filter.Period != "" {
+		query = query.Where("payment_schedules.period = ?", filter.Period)
 	}
 
 	if filter.ServiceID != nil {

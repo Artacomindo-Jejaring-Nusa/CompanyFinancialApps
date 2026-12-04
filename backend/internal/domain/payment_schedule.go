@@ -25,6 +25,7 @@ type PaymentSchedule struct {
 
 type PaymentScheduleFilter struct {
 	Status        string // UPCOMING, DUE_TODAY, DUE_SOON, OVERDUE, PAID, ALL
+	Period        string // YYYY-MM
 	ServiceID     *uuid.UUID
 	CustomerID    int64
 	ProviderID    int64
