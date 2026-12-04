@@ -128,7 +128,7 @@ func (h *IntegrationHandler) GetPaymentReports(c *gin.Context) {
 	stat.Currency = "IDR"
 	stat.Period = period
 
-	// Overdue Aging Matrix
+	// Overdue Aging Matrix (matches FSPMS Financial Reports & Forecast buckets across all unpaid overdue schedules)
 	type AgingRow struct {
 		DueDate         time.Time
 		RemainingAmount float64
@@ -136,8 +136,13 @@ func (h *IntegrationHandler) GetPaymentReports(c *gin.Context) {
 	var unpaidRows []AgingRow
 	agingQuery := h.db.WithContext(ctx).Table("payment_schedules").
 		Select("due_date, remaining_amount").
-		Where("payment_schedules.status NOT IN ('PAID', 'CANCELLED') AND payment_schedules.remaining_amount > 0")
-	agingQuery = applySchedulePeriodDateFilter(agingQuery, period, startDate, endDate)
+		Where("payment_schedules.status NOT IN ('PAID', 'CANCELLED') AND payment_schedules.remaining_amount > 0 AND payment_schedules.due_date <= ?", today)
+	if startDate != "" {
+		agingQuery = agingQuery.Where("payment_schedules.due_date >= ?", startDate)
+	}
+	if endDate != "" {
+		agingQuery = agingQuery.Where("payment_schedules.due_date <= ?", endDate)
+	}
 	agingQuery.Scan(&unpaidRows)
 
 	type AgingBucketDTO struct {
@@ -149,29 +154,29 @@ func (h *IntegrationHandler) GetPaymentReports(c *gin.Context) {
 	}
 
 	agingBuckets := []AgingBucketDTO{
-		{AgingBucket: "current", Label: "Belum Jatuh Tempo"},
-		{AgingBucket: "1_30_days", Label: "1 - 30 Hari"},
+		{AgingBucket: "0_7_days", Label: "0 - 7 Hari"},
+		{AgingBucket: "8_30_days", Label: "8 - 30 Hari"},
 		{AgingBucket: "31_60_days", Label: "31 - 60 Hari"},
-		{AgingBucket: "61_90_days", Label: "61 - 90 Hari"},
-		{AgingBucket: "over_90_days", Label: "> 90 Hari (Macet)"},
+		{AgingBucket: "over_60_days", Label: "> 60 Hari"},
 	}
 
 	var totalAgingAmount float64
 	for _, row := range unpaidRows {
 		due := time.Date(row.DueDate.Year(), row.DueDate.Month(), row.DueDate.Day(), 0, 0, 0, 0, today.Location())
 		daysOverdue := int(today.Sub(due).Hours() / 24)
+		if daysOverdue < 0 {
+			continue
+		}
 		idx := 0
 		switch {
-		case daysOverdue <= 0:
+		case daysOverdue <= 7:
 			idx = 0
 		case daysOverdue <= 30:
 			idx = 1
 		case daysOverdue <= 60:
 			idx = 2
-		case daysOverdue <= 90:
-			idx = 3
 		default:
-			idx = 4
+			idx = 3
 		}
 		agingBuckets[idx].InvoiceCount++
 		agingBuckets[idx].TotalAmount += row.RemainingAmount
@@ -190,7 +195,9 @@ func (h *IntegrationHandler) GetPaymentReports(c *gin.Context) {
 		ProviderID        int64   `json:"provider_id"`
 		ProviderName      string  `json:"provider_name"`
 		ServiceCategory   string  `json:"service_category"`
+		ActiveServices    int64   `json:"active_services"`
 		TotalBills        int64   `json:"total_bills"`
+		TotalBilling      float64 `json:"total_billing"`
 		TotalBilledAmount float64 `json:"total_billed_amount"`
 		TotalAmount       float64 `json:"total_amount"`
 		TotalPaidAmount   float64 `json:"total_paid_amount"`
@@ -211,7 +218,9 @@ func (h *IntegrationHandler) GetPaymentReports(c *gin.Context) {
 		providers.id as provider_id,
 		providers.provider_name as provider_name,
 		COALESCE(NULLIF(MAX(service_types.name), ''), 'Bandwidth & Uplink') as service_category,
+		COUNT(DISTINCT CASE WHEN services.status = 'ACTIVE' THEN services.id END) as active_services,
 		COUNT(payment_schedules.id) as total_bills,
+		COALESCE(SUM(payment_schedules.amount), 0) as total_billing,
 		COALESCE(SUM(payment_schedules.amount), 0) as total_billed_amount,
 		COALESCE(SUM(payment_schedules.amount), 0) as total_amount,
 		COALESCE(SUM(CASE WHEN payment_schedules.status = 'PAID' THEN payment_schedules.amount ELSE payment_schedules.amount - payment_schedules.remaining_amount END), 0) as total_paid_amount,
@@ -265,9 +274,10 @@ func (h *IntegrationHandler) GetPaymentsList(c *gin.Context) {
 
 	// Fetch payment history realizations & voucher references in batch
 	type historyAgg struct {
-		ScheduleID       uuid.UUID
-		TotalRealization float64
-		LatestReference  string
+		ScheduleID        uuid.UUID
+		TotalRealization  float64
+		LatestReference   string
+		LatestPaymentDate *time.Time
 	}
 	historyMap := make(map[uuid.UUID]historyAgg)
 	if len(schedules) > 0 {
@@ -286,6 +296,10 @@ func (h *IntegrationHandler) GetPaymentsList(c *gin.Context) {
 			agg.TotalRealization += ph.PaymentAmount
 			if agg.LatestReference == "" && ph.PaymentReference != "" {
 				agg.LatestReference = ph.PaymentReference
+			}
+			if agg.LatestPaymentDate == nil && !ph.PaymentDate.IsZero() {
+				d := ph.PaymentDate
+				agg.LatestPaymentDate = &d
 			}
 			historyMap[ph.ScheduleID] = agg
 		}
@@ -319,21 +333,28 @@ func (h *IntegrationHandler) GetPaymentsList(c *gin.Context) {
 
 	dtoList := make([]PaymentDTO, 0, len(schedules))
 	for _, s := range schedules {
+		agg := historyMap[s.ID]
+
 		var pDate *string
 		if s.PaymentDate != nil {
 			str := s.PaymentDate.Format("2006-01-02")
 			pDate = &str
+		} else if agg.LatestPaymentDate != nil {
+			str := agg.LatestPaymentDate.Format("2006-01-02")
+			pDate = &str
+		} else if strings.EqualFold(s.Status, "PAID") {
+			str := s.DueDate.Format("2006-01-02")
+			pDate = &str
 		}
 
 		paidAmt := s.Amount - s.RemainingAmount
-		if s.Status == "PAID" && paidAmt <= 0 {
+		if strings.EqualFold(s.Status, "PAID") && paidAmt <= 0 {
 			paidAmt = s.Amount
 		}
 		if paidAmt < 0 {
 			paidAmt = 0
 		}
 
-		agg := historyMap[s.ID]
 		totalRealization := agg.TotalRealization
 		if totalRealization <= 0 {
 			totalRealization = paidAmt
@@ -359,7 +380,7 @@ func (h *IntegrationHandler) GetPaymentsList(c *gin.Context) {
 			RemainingAmount:  s.RemainingAmount,
 			PaidAmount:       paidAmt,
 			TotalRealization: totalRealization,
-			Status:           s.Status,
+			Status:           strings.ToLower(s.Status),
 			PaymentDate:      pDate,
 			PaidAt:           pDate,
 			VoucherNo:        agg.LatestReference,
